@@ -741,12 +741,27 @@ static void live_vis_copy_window(uint64_t end)
 }
 
 /* 1KO125: minimum VIS frame score (sstv/vis.c accepts from 0.50).  Picture
- * content can pass for a header with a score of 0.50..0.57 (a flat area reads
- * as leader, a sync pulse as start bit), real headers score far higher. */
+ * content can pass for a header with a score of 0.50..0.57 on real
+ * recordings (a flat area reads as leader, a sync pulse as start bit), real
+ * headers score far higher.
+ * Restart: a VIS over a picture that goes on underneath scores lower even
+ * when it is heard well (sstv_vis_detect, 1-s windows, Robot 36): old
+ * picture absent 0.93-0.99 (leader 0.66-0.99), -5 dB SNR 0.84-0.87 (0.34);
+ * old picture at -6 dB 0.84-0.86, at -5 dB SNR 0.74-0.79 (0.30); old
+ * picture at the same level 0.60-0.64 (0.22-0.68).  With 0.80 / 0.25 the
+ * Restart failed from -3 dB to the same level although the new picture's
+ * syncs were there (Manual RX took it); with 0.58 / 0.10 it starts in all
+ * those cases.  Against false Restarts: 56 pictures without a second VIS
+ * (Robot 8/36/72, Martin M1/M2, Scottie S1/S2, flat 1900 Hz, grey/black
+ * lines, noise, mixed; SNR 30 and 3 dB) gave none, picture content never
+ * above 0.36 there; the margin to the 0.50..0.57 above is thin, so rc_check()
+ * (the new mode's syncs in the 3 s after the VIS) remains the real guard.
+ * If false Restarts show up on the radio, 0.60-0.62 still keeps most of the
+ * "same level" cases.  Measured with encoder.c signals, noise and overlap. */
 #define SSTV_VIS_MIN_LISTEN       0.65f   /* listening, no picture coming in      */
-#define SSTV_VIS_MIN_RESTART      0.80f   /* a new VIS over the picture coming in */
+#define SSTV_VIS_MIN_RESTART      0.58f   /* a new VIS over the picture coming in (was 0.80) */
 #define SSTV_VIS_MIN_UNSUPPORTED  0.70f   /* "Unsupported SSTV mode" message      */
-#define SSTV_VIS_MIN_LEADER_RESTART 0.25f /* ... and its leader (real: >= 0.25 to -6 dB) */
+#define SSTV_VIS_MIN_LEADER_RESTART 0.10f /* ... and its leader (was 0.25; vis.c: a VIS at -12 dB ~0.10) */
 #define SSTV_RESTART_CONFIRM_S    3.0     /* line syncs looked at after a Restart VIS, s */
 #define SSTV_VIS_RETRY_SHIFT      (SSTV_SAMPLE_RATE / 40)  /* 25 ms, see live_detect_vis_retry() */
 
@@ -1658,7 +1673,21 @@ static void audio_cb(size_t n, float *samples)
         return;
     }
 
-    if (!live_enabled) { pthread_mutex_unlock(&live_mutex); return; }
+    if (!live_enabled) {
+        /* 1KO125: capture over, the decoder not started yet (ui_timer_cb()
+         * starts it when the previous decode is done): keep the ring
+         * current, so the scan of the last 2 s has no hole.  Not while
+         * transmitting: the RX audio then is not the band. */
+        if (live_decode_pending && !live_capturing && tx_ui_state != SSTV_TX_UI_RF) {
+            for (size_t i=0;i<n;++i) {
+                live_ring[live_ring_pos]=samples[i];
+                live_ring_pos=(live_ring_pos+1)%SSTV_PREBUF_SAMPLES;
+                if (live_ring_count<SSTV_PREBUF_SAMPLES) ++live_ring_count;
+            }
+            live_ring_total += n;
+        }
+        pthread_mutex_unlock(&live_mutex); return;
+    }
 
     if (live_capturing) {
         long room=live_target-live_written;
@@ -1685,30 +1714,28 @@ static void audio_cb(size_t n, float *samples)
             last_sec=sec;
             fprintf(stderr,"SSTV LIVE: receiving %s into RAM... %d / %.0f s\n",live_info.name,sec,(double)live_target/SSTV_SAMPLE_RATE);
         }
-        if (live_written >= live_target) {
-            sstv_dbg_capture_report("TARGET");
-            live_capturing=false; live_decode_pending=true; live_enabled=false;
-            fprintf(stderr,"SSTV LIVE: expected %s duration reached; RAM capture complete (%ld samples)\n",
-                    live_info.name,live_written);
-            pthread_mutex_unlock(&live_mutex); return;
-        }
-
-        /* Historical behaviour ends here.  With RESTART OFF we return exactly
-         * as before; the parallel VIS detector below is completely bypassed. */
-        if (!live_restart_enabled) {
-            pthread_mutex_unlock(&live_mutex); return;
-        }
-
-        /* RESTART ON: keep the rolling detector buffer current, but NEVER run
-         * live_find_vis() here.  This is the real-time audio callback: the old
-         * synchronous scan starved the 12-kHz stream and created a large audio
-         * backlog.  ui_timer_cb() performs the expensive scan from a snapshot. */
+        /* Keep the rolling VIS ring current, but NEVER run live_find_vis()
+         * here.  This is the real-time audio callback: the old synchronous
+         * scan starved the 12-kHz stream and created a large audio backlog.
+         * ui_timer_cb() performs the expensive scans from a snapshot: the
+         * Restart scan with RESTART ON, and (both ON and OFF) the scan of
+         * the last 2 s when the capture is over.  1KO125: fed with RESTART
+         * OFF too: a VIS that starts in the last second of a capture is
+         * only complete after it, and with the ring left empty it was lost
+         * (two pictures sent with no or a short pause). */
         for (size_t i=0;i<n;++i) {
             live_ring[live_ring_pos]=samples[i];
             live_ring_pos=(live_ring_pos+1)%SSTV_PREBUF_SAMPLES;
             if (live_ring_count<SSTV_PREBUF_SAMPLES) ++live_ring_count;
         }
         live_ring_total += n;
+
+        if (live_written >= live_target) {
+            sstv_dbg_capture_report("TARGET");
+            live_capturing=false; live_decode_pending=true; live_enabled=false;
+            fprintf(stderr,"SSTV LIVE: expected %s duration reached; RAM capture complete (%ld samples)\n",
+                    live_info.name,live_written);
+        }
         pthread_mutex_unlock(&live_mutex); return;
     }
 

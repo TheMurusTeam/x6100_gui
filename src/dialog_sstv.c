@@ -1639,7 +1639,17 @@ static void ui_timer_cb(lv_timer_t *timer)
         dec_samples=live_samples; dec_written=live_written; dec_info=live_info;
         dec_abort=false;
         live_samples=NULL; live_written=live_target=0;
-        live_ring_pos=live_ring_count=0; live_wait_samples=live_wait_log_mark=0;
+        live_wait_samples=live_wait_log_mark=0;
+        /* 1KO125: the ring is no longer emptied here.  A VIS that starts in
+         * the last second of the capture is only complete in a window after
+         * it, and one turned down by the Restart thresholds may pass the
+         * listening one: the listening scan starts again from the oldest
+         * window of the ring, i.e. the last ~2 s, with SSTV_VIS_MIN_LISTEN.
+         * The ring holds only audio after this picture's VIS (emptied by
+         * live_capture_from()), so that VIS is not found again.  A
+         * candidate taken (rc_take) starts its capture below, which empties
+         * the ring as usual. */
+        if (rc_take < 0) live_scan_next_end = 0;
         live_enabled = (tx_ui_state != SSTV_TX_UI_RF);   /* not while transmitting */
         /* 1KO125: Canvas split: when one of the two pictures is over it is
          * saved and the other goes on alone, on the main canvas.  NEW PIC
