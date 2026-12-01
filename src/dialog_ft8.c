@@ -51,6 +51,9 @@
 #include "qso_log.h"
 #include "dxcc.h"
 #include "scheduler.h"
+#include "digi_menu.h"
+#include "ftx_freqs.h"
+#include "band_plan.h"
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -60,6 +63,7 @@
 #include <time.h>
 #include <sys/time.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <errno.h>
 #include <ctype.h>
 
@@ -80,6 +84,10 @@
 #define FT2_WIDTH_HZ    167
 
 #define MAX_TX_START_DELAY 1.5f
+/* A station picked by hand, as WSJT-X: up to 75 % into the slot (tx_worker.c
+ * leaves out what's already past). FT4's 75 % is after its message has ended. */
+#define PICKED_TX_START_FT8 11.25f
+#define PICKED_TX_START_FT4 5.0f
 
 /* ---- FT8 / FT4 / FT2 ------------------------------------------------
  * cfg.ft8.protocol: FTX_PROTOCOL_FT4 (0), FTX_PROTOCOL_FT8 (1) or
@@ -110,9 +118,12 @@ static int ftx_width_hz(void) {
 }
 
 /* A transmission may start this late into its slot. FT2 lasts 2.52 s
- * and must end inside the 3.75 s slot. */
-static float ftx_max_tx_start(void) {
-    return ftx_is_ft2() ? 0.8f : MAX_TX_START_DELAY;
+ * and must end inside the 3.75 s slot. A CQ or an automatic reply would
+ * rather wait for a slot it can fill. */
+static float ftx_max_tx_start(bool picked) {
+    if (ftx_is_ft2()) return 0.8f;
+    if (!picked) return MAX_TX_START_DELAY;
+    return ftx_mode() == FTX_PROTOCOL_FT4 ? PICKED_TX_START_FT4 : PICKED_TX_START_FT8;
 }
 
 static qso_log_mode_t ftx_log_mode(void) {
@@ -136,8 +147,20 @@ static ft8_state_t state = RX_PROCESS;
 static SubjectInt *tx_enabled;
 static SubjectInt *cq_enabled;
 static bool        tx_time_slot;
+static bool        tx_picked;       /* the operator chose this station just now */
 
-static ftx_tx_msg_t tx_msg;
+/* tx_msg and tx_time_slot: written by the GUI, the decoder and the TX
+ * thread (ft8/tx_worker.c), so under tx_mux */
+static ftx_tx_msg_t    tx_msg;
+static pthread_mutex_t tx_mux = PTHREAD_MUTEX_INITIALIZER;
+/* What is on the air, and a message found too late to swap in (the TX
+ * thread only) */
+static char            tx_on_air[sizeof(tx_msg.msg)];
+static int32_t         tx_on_air_freq;
+static char            tx_not_swapped[sizeof(tx_msg.msg)];
+/* Counts the stops (tx_stop_done); a transmission started before one ends */
+static atomic_uint     tx_stop_seq;
+static unsigned        tx_seq_at_start;
 
 /* The lv_table widget is owned by ft8_ui/table_view; expose its handle as
  * `table` so existing fade/group/anim call sites need no rename. */
@@ -191,6 +214,8 @@ static void on_message_cb(const char *text, int snr, float freq_hz, float time_s
 static void on_slot_end_cb(const slot_info_t *info, void *ctx);
 static void on_tick_cb(const slot_info_t *info, bool new_slot,
                        float sec_since_slot_start, void *ctx);
+/* The TX thread's (ft8/tx_worker.c) */
+static void tx_tick_cb(bool odd, float sec_since_slot_start, void *ctx);
 
 static const char * cq_all_label_getter();
 static const char * protocol_label_getter();
@@ -208,6 +233,7 @@ static void hold_tx_freq_cb(struct button_data_t *btn_data);
 static void mode_auto_cb(struct button_data_t *btn_data);
 static void cq_modifier_cb(struct button_data_t *btn_data);
 static void time_sync(struct button_data_t *btn_data);
+static void freq_list_cb(struct button_data_t *btn_data);
 
 static void force_save_qso(struct button_data_t *btn_data);
 static const char * map_label_getter();
@@ -256,6 +282,7 @@ static button_data_t button_cq_mod = { .type=BTN_TEXT, .label = "CQ\nModifier", 
 static button_data_t button_time_sync = { .type=BTN_TEXT, .label = "Time\nSync", .press = time_sync };
 
 static button_data_t button_psk = { .type=BTN_TEXT_FN, .label_fn = psk_label_getter, .press = psk_cb, .hold = psk_hold_cb };
+static button_data_t button_freq_list = { .type=BTN_TEXT, .label = "Freq\nlist", .press = freq_list_cb };
 
 static buttons_page_t btn_page_1 = {
     {&button_page_1, &button_show_cq_all, &button_mode_ft4_ft8, &button_tx_cq_en_dis, &button_tx_call_en_dis}
@@ -266,7 +293,7 @@ static buttons_page_t btn_page_2 = {
 };
 
 static buttons_page_t btn_page_3 = {
-    {&button_page_3, &button_cq_mod, &button_time_sync, &button_psk}
+    {&button_page_3, &button_cq_mod, &button_time_sync, &button_psk, &button_freq_list}
 };
 
 static dialog_t dialog = {
@@ -305,7 +332,12 @@ static const char *udp_mode_str(void) {
  * message always starts with it ("DXCALL MYCALL ..."), except for CQ. */
 static void udp_current_dx_call(char *out, size_t out_sz) {
     size_t      i = 0;
-    const char *src = tx_msg.msg;
+    char        msg[sizeof(tx_msg.msg)];
+    const char *src = msg;
+
+    pthread_mutex_lock(&tx_mux);
+    strcpy(msg, tx_msg.msg);
+    pthread_mutex_unlock(&tx_mux);
 
     out[0] = '\0';
     if (src[0] == '\0') return;
@@ -408,6 +440,19 @@ static void save_qso(const char *remote_callsign, const char *remote_grid, const
     lv_finder_clear_cursor(finder);
 }
 
+/* Every way of stopping TX ends with this, after what it changes: a
+ * transmission the TX thread had just decided on stops too. */
+static void tx_stop_done(void) {
+    atomic_fetch_add(&tx_stop_seq, 1);
+}
+
+static bool tx_msg_pending(void) {
+    pthread_mutex_lock(&tx_mux);
+    bool pending = tx_msg.msg[0] != '\0';
+    pthread_mutex_unlock(&tx_mux);
+    return pending;
+}
+
 static void worker_init() {
     qso_processor = ftx_qso_processor_init(PARAM_T_GET(cfg.callsign()), PARAM_T_GET(cfg.qth()),
                                            save_qso,
@@ -430,10 +475,16 @@ static void worker_init() {
     if (audio_worker) {
         audio_worker_start(audio_worker);
     }
+    tx_worker_start(tx_tick_cb, NULL);
 }
 
 static void worker_done() {
-    state = RX_PROCESS;
+    state = RX_PROCESS;     /* a transmission stops (tx_should_abort_cb) */
+    pthread_mutex_lock(&tx_mux);
+    tx_msg.msg[0] = '\0';
+    pthread_mutex_unlock(&tx_mux);
+    tx_stop_done();
+    tx_worker_stop();
 
     if (audio_worker) {
         audio_worker_destroy(audio_worker);
@@ -446,7 +497,6 @@ static void worker_done() {
         qso_processor = NULL;
     }
     lv_finder_clear_cursor(finder);
-    tx_msg.msg[0] = '\0';
 }
 
 /* Table widget lifecycle, draw, scroll and message insertion all live
@@ -485,6 +535,7 @@ static void rx_filter_set(int low, int high) {
 }
 
 static void destruct_cb() {
+    digi_menu_close();      /* the Freq list goes with the window: not left behind in digi_menu.c */
     dsp_audio_set_active(dsp_audio_sub_id, false);
     keyboard_close();
     worker_done();
@@ -587,6 +638,70 @@ static void band_cb(lv_event_t * e) {
     worker_done();
     worker_init();
     clean_screen();
+}
+
+/*
+ * Freq list (page 3): every FT8 or FT4 frequency WSJT-X knows for these
+ * bands (ftx_freqs.c), the standard ones and the others, such as where
+ * DXpeditions run Fox and Hound. The band buttons keep stepping through
+ * the standard ones. The list starts on the frequency closest to the dial.
+ */
+static ftx_freq_t freq_list[DIGI_MENU_MAX];
+static int        freq_list_n;
+
+static void freq_label(const ftx_freq_t *f, char *out, size_t size) {
+    const char *band = band_plan_band_name(f->hz);
+
+    snprintf(out, size, "%s %s%s%s", ftx_mode_name(), band ? band : "", f->what ? " " : "",
+             f->what ? f->what : "");
+}
+
+static void freq_list_pick(int item, void *ctx) {
+    char label[48];
+
+    (void)ctx;
+    if (item < 0 || item >= freq_list_n) {
+        return;
+    }
+    freq_label(&freq_list[item], label, sizeof(label));
+    cfg_digital_set((int32_t)freq_list[item].hz, x6100_mode_usb_dig, label);
+    msg_update_text_fmt("%s", label);
+    psk_update();
+
+    worker_done();
+    worker_init();
+    clean_screen();
+}
+
+static void freq_list_cb(struct button_data_t *btn_data) {
+    static char text[DIGI_MENU_MAX][64];      /* digi_menu's ITEM_LEN */
+    const char *items[DIGI_MENU_MAX];
+    char        title[64];
+    uint32_t    dial = (uint32_t)cparam_i_get(cfg.cur.fg_freq());
+    int         protocol = param_i_get(cfg.ft8.protocol());
+
+    (void)btn_data;
+    if (digi_menu_is_open()) {
+        digi_menu_close();
+        return;
+    }
+    freq_list_n = ftx_freqs(protocol, band_plan_region(), freq_list, DIGI_MENU_MAX);
+    if (freq_list_n == 0) {
+        msg_update_text_fmt("%s: one frequency per band, on the band buttons", ftx_mode_name());
+        return;
+    }
+    for (int i = 0; i < freq_list_n; i++) {
+        char label[40];
+
+        freq_label(&freq_list[i], label, sizeof(label));
+        snprintf(text[i], sizeof(text[i]), "%s%2u.%03u.%u  %s", freq_list[i].hz == dial ? "* " : "  ",
+                 (unsigned)(freq_list[i].hz / 1000000), (unsigned)(freq_list[i].hz / 1000 % 1000),
+                 (unsigned)(freq_list[i].hz / 100 % 10), label);
+        items[i] = text[i];
+    }
+    snprintf(title, sizeof(title), "%s frequencies: MFK to choose, press to tune", ftx_mode_name());
+    digi_menu_open(dialog.obj, title, items, freq_list_n, freq_list_pick, NULL, NULL);
+    digi_menu_select(ftx_freqs_closest(freq_list, freq_list_n, dial));
 }
 
 static void msg_timer(lv_timer_t *t) {
@@ -790,6 +905,9 @@ static void construct_cb(lv_obj_t *parent) {
     dsp_watch[2] = subject_subscribe((Subject *)cfg.dsp.dnf(), dsp_held_cb, NULL);
     dsp_watch[3] = subject_subscribe((Subject *)cfg.dsp.dnf_auto(), dsp_held_cb, NULL);
 
+    // setup tx_worker (with lower sample rate), before worker_init() starts its thread
+    tx_worker_construct(&app_ports, AUDIO_PLAY_RATE / 8);
+
     worker_init();
 
     if (dsp_audio_sub_id == AUDIO_SUB_INVALID) {
@@ -824,9 +942,6 @@ static void construct_cb(lv_obj_t *parent) {
     } else {
         base_gain_offset = -16.4f + log10f(target_pwr) * 10.0f;
     }
-
-    // setup tx_worker (with lower sample rate)
-    tx_worker_construct(&app_ports, AUDIO_PLAY_RATE / 8);
 }
 
 /* Buttons */
@@ -912,9 +1027,15 @@ static void psk_on_spot(const char *call, const char *grid, int snr, int64_t whe
     map_view_heard_you(call, grid, snr, when);
 }
 
+/* -1: nothing to report yet. The map says who heard you only while listening. */
+static void psk_set_up(int up) {
+    psk_up = up;
+    map_view_set_you_up(up == 1);
+}
+
 static void psk_on_state(bool up) {
     if (psk_up == (int)up) return;
-    psk_up = up;
+    psk_set_up(up);
     msg_update_text_fmt("PSK Reporter: %s", up ? "listening for who hears you" : "no connection, trying again");
 }
 
@@ -922,9 +1043,10 @@ static void psk_on_state(bool up) {
 static void psk_update(void) {
     static const psk_reporter_cb_t cb = {.on_spot = psk_on_spot, .on_state = psk_on_state};
     bool on = param_i_get(cfg.ft8.psk());
+    const char *band = on ? psk_reporter_band(cparam_i_get(cfg.cur.fg_freq())) : NULL;
     map_view_set_you_minutes(on ? param_i_get(cfg.ft8.psk_min()) : 0);
-    psk_reporter_watch(PARAM_T_GET(cfg.callsign()), on ? psk_reporter_band(cparam_i_get(cfg.cur.fg_freq())) : NULL,
-                       ftx_mode_name(), &cb);
+    if (!band) psk_set_up(-1);
+    psk_reporter_watch(PARAM_T_GET(cfg.callsign()), band, ftx_mode_name(), &cb);
 }
 
 static const char * psk_label_getter() {
@@ -1014,7 +1136,7 @@ static void psk_cb(struct button_data_t *btn_data) {
         return;
     }
     param_i_set(cfg.ft8.psk(), on);
-    psk_up = -1;
+    psk_set_up(-1);
     if (!on) map_view_forget_you();
     psk_update();
     buttons_refresh(btn_data);
@@ -1046,10 +1168,10 @@ static void mode_ft4_ft8_cb(struct button_data_t *btn_data) {
     else {
         proto = FTX_PROTOCOL_FT8;
     }
+    worker_done();          /* the TX thread stops before the mode changes */
     param_i_set(cfg.ft8.protocol(), proto);
     subject_i_set(cq_enabled, false);
 
-    worker_done();
     worker_init();
     clean_screen();
     load_band(0);
@@ -1082,15 +1204,17 @@ static void tx_cq_en_dis_cb(struct button_data_t *btn_data) {
         subject_i_set(cq_enabled, true);
         subject_i_set(tx_enabled, true);
 
+        pthread_mutex_lock(&tx_mux);
         cq_make_message(PARAM_T_GET(cfg.callsign()), PARAM_T_GET(cfg.qth()), PARAM_T_GET(cfg.ft8.cq_modifier()), tx_msg.msg);
 
         struct timespec now;
         clock_gettime(CLOCK_REALTIME, &now);
         float time_since_slot_start;
         tx_time_slot = !get_time_slot(now, &time_since_slot_start);
-        if (time_since_slot_start < ftx_max_tx_start()) {
+        if (time_since_slot_start < ftx_max_tx_start(false)) {
             tx_time_slot = !tx_time_slot;
         }
+        tx_picked = false;
 
         if (tx_msg.msg[2] == '_') {
             msg_schedule_text_fmt("Next TX: CQ %s", tx_msg.msg + 3);
@@ -1099,13 +1223,17 @@ static void tx_cq_en_dis_cb(struct button_data_t *btn_data) {
         }
         tx_msg.repeats = param_i_get(cfg.ft8.max_repeats());
         ftx_qso_processor_reset(qso_processor);
+        pthread_mutex_unlock(&tx_mux);
         lv_finder_clear_cursor(finder);
     } else {
         if (state == TX_PROCESS) {
             state = RX_PROCESS;
         }
         subject_i_set(cq_enabled, false);
+        pthread_mutex_lock(&tx_mux);
         tx_msg.msg[0] = '\0';
+        pthread_mutex_unlock(&tx_mux);
+        tx_stop_done();
     }
 }
 
@@ -1127,13 +1255,17 @@ static void tx_call_en_dis_cb(struct button_data_t *btn_data) {
         if (state == TX_PROCESS) {
             state = RX_PROCESS;
         }
+        tx_picked = false;
         subject_i_set(tx_enabled, false);
+        tx_stop_done();
     }
 }
 
 static void tx_call_off() {
-    state = RX_PROCESS;
+    state     = RX_PROCESS;
+    tx_picked = false;
     subject_i_set(tx_enabled, false);
+    tx_stop_done();
 }
 
 static void cq_modifier_cb(struct button_data_t *btn_data) {
@@ -1186,13 +1318,22 @@ static void on_table_press(const cell_data_t *cell_data) {
         return;
     }
 
+    char next_tx[sizeof(tx_msg.msg)];
+
+    pthread_mutex_lock(&tx_mux);
     ftx_qso_processor_start_qso(qso_processor, (ftx_msg_meta_t *)&cell_data->meta, &tx_msg);
-    if (strlen(tx_msg.msg) > 0) {
-        lv_finder_set_cursor(finder, cell_data->meta.freq_hz);
+    strcpy(next_tx, tx_msg.msg);
+    if (next_tx[0]) {
         if (!param_i_get(cfg.ft8.hold_freq())) {
             set_freq(cell_data->meta.freq_hz);
         }
         tx_time_slot = !cell_data->odd;
+        tx_picked    = true;
+    }
+    pthread_mutex_unlock(&tx_mux);
+
+    if (next_tx[0]) {
+        lv_finder_set_cursor(finder, cell_data->meta.freq_hz);
         subject_i_set(tx_enabled, true);
         {
             cell_data_t cd;
@@ -1200,7 +1341,7 @@ static void on_table_press(const cell_data_t *cell_data) {
             snprintf(cd.text, sizeof(cd.text), "Start QSO with %s", cell_data->meta.call_de);
             scheduler_put(add_msg_cb, &cd, sizeof(cell_data_t));
         }
-        msg_schedule_text_fmt("Next TX: %s", tx_msg.msg);
+        msg_schedule_text_fmt("Next TX: %s", next_tx);
     } else {
         msg_schedule_text_fmt("Invalid message");
         tx_call_off();
@@ -1210,10 +1351,13 @@ static void on_table_press(const cell_data_t *cell_data) {
 /* The RFG knob's press (ESC), as JS8: the first stops TX, sending or waiting
  * for its slot; the next closes the app. */
 static void on_table_close(void) {
-    if (state == TX_PROCESS || subject_i_get(cq_enabled) || (tx_msg.msg[0] && subject_i_get(tx_enabled))) {
+    if (state == TX_PROCESS || subject_i_get(cq_enabled) || (tx_msg_pending() && subject_i_get(tx_enabled))) {
         tx_call_off();
         subject_i_set(cq_enabled, false);
+        pthread_mutex_lock(&tx_mux);
         tx_msg.msg[0] = '\0';
+        pthread_mutex_unlock(&tx_mux);
+        tx_stop_done();
         msg_update_text_fmt("TX stopped");
         return;
     }
@@ -1285,10 +1429,52 @@ static bool get_time_slot(struct timespec now, float *sec_since_start) {
  * (see cq_make_message()). */
 
 /* TX waveform synthesis + per-block ALC gain correction live in
- * ft8/tx_worker.c. The dialog only owns the per-session abort flag. */
+ * ft8/tx_worker.c. The dialog owns the per-session abort flag and what
+ * should be on the air: a decode that moves the QSO on while a message is
+ * going out swaps it, as WSJT-X does, while the far end can still get the
+ * new one whole and a late start would be allowed. On another frequency
+ * this one stops and the TX thread starts the new one at once. */
 static bool tx_should_abort_cb(void *ctx) {
     (void)ctx;
-    return state != TX_PROCESS;
+    struct timespec now;
+    float           sec;
+    char            next_tx[sizeof(tx_msg.msg)];
+
+    if (state != TX_PROCESS || atomic_load(&tx_stop_seq) != tx_seq_at_start) {
+        return true;
+    }
+    clock_gettime(CLOCK_REALTIME, &now);
+    bool odd = get_time_slot(now, &sec);
+    if (sec >= ftx_max_tx_start(false)) {
+        return false;
+    }
+
+    /* Never waits while sending: the decoder holds the lock through a QSO
+     * save (the SD card); the next part looks again */
+    if (pthread_mutex_trylock(&tx_mux) != 0) {
+        return false;
+    }
+    strcpy(next_tx, tx_msg.msg);
+    bool moved_on   = next_tx[0] && tx_time_slot == odd && strcmp(next_tx, tx_on_air) != 0 &&
+                      strcmp(next_tx, tx_not_swapped) != 0;
+    /* Each decode's frequency differs by a few Hz: only a move off the
+     * signal's own width is another frequency */
+    bool other_freq = abs((int)param_i_get(cfg.ft8.tx_freq()) - (int)tx_on_air_freq) > ftx_width_hz();
+    pthread_mutex_unlock(&tx_mux);
+
+    if (!moved_on) {
+        return false;
+    }
+    if (other_freq) {
+        return true;
+    }
+    if (tx_worker_swap(next_tx)) {
+        strcpy(tx_on_air, next_tx);
+        add_tx_text(next_tx);
+    } else {
+        strcpy(tx_not_swapped, next_tx);
+    }
+    return false;
 }
 
 /**
@@ -1330,21 +1516,32 @@ static void add_rx_text(int16_t snr, const char * text, slot_info_t *s_info, flo
     memset(&meta, 0, sizeof(meta));
     meta.freq_hz = freq_hz;
     meta.time_sec = time_sec;
-    char * old_msg = strdup(tx_msg.msg);
-    ftx_qso_processor_add_rx_text(qso_processor, text, snr, &meta, &tx_msg);
+    char old_msg[sizeof(tx_msg.msg)];
+    char next_tx[sizeof(tx_msg.msg)];
 
-    if ((strlen(tx_msg.msg) > 0) && (strcmp(old_msg, tx_msg.msg) != 0)) {
-        lv_finder_set_cursor(finder, meta.freq_hz);
+    /* The message, its frequency and slot change together: the TX thread
+     * may swap a message going out for it (tx_should_abort_cb). */
+    pthread_mutex_lock(&tx_mux);
+    strcpy(old_msg, tx_msg.msg);
+    ftx_qso_processor_add_rx_text(qso_processor, text, snr, &meta, &tx_msg);
+    strcpy(next_tx, tx_msg.msg);
+    bool changed = (next_tx[0] != '\0') && (strcmp(old_msg, next_tx) != 0);
+    if (changed) {
         if (!param_i_get(cfg.ft8.hold_freq())) {
             set_freq(freq_hz);
         }
         tx_time_slot = !s_info->odd;
-        msg_schedule_text_fmt("Next TX: %s", tx_msg.msg);
+        tx_picked    = false;
+    }
+    pthread_mutex_unlock(&tx_mux);
+
+    if (changed) {
+        lv_finder_set_cursor(finder, meta.freq_hz);
+        msg_schedule_text_fmt("Next TX: %s", next_tx);
         if (subject_i_get(cq_enabled)) {
             subject_i_set(cq_enabled, false);
         }
     }
-    free(old_msg);
 
     ft8_cell_type_t cell_type;
     bool            map_only = false;
@@ -1423,36 +1620,65 @@ static void on_slot_end_cb(const slot_info_t *info, void *ctx) {
     }
 }
 
-static void on_tick_cb(const slot_info_t *info, bool new_slot,
-                       float sec_since_slot_start, void *ctx) {
+/* On the TX thread (ft8/tx_worker.c), at each slot's start and every
+ * 100 ms: keys on time, whatever the decoder is doing (it may still be on
+ * the slot just ended; tx_should_abort_cb takes what it finds late). */
+static void tx_tick_cb(bool odd, float sec_since_slot_start, void *ctx) {
     (void)ctx;
+    unsigned seq = atomic_load(&tx_stop_seq);     /* before anything is looked at */
 
-    bool have_tx_msg = tx_msg.msg[0] != '\0';
-
-    if ((sec_since_slot_start < ftx_max_tx_start()) && have_tx_msg) {
-        if ((tx_time_slot == info->odd) && subject_i_get(tx_enabled)) {
-            state = TX_PROCESS;
-            add_tx_text(tx_msg.msg);
-            /* tx_worker sends at FT8_TX_AUDIO_HZ with the VFO moved to put it on tx_freq */
-            app_wf_set_tx_shift((int)param_i_get(cfg.ft8.tx_freq()) - FT8_TX_AUDIO_HZ);
-            tx_worker_run(tx_msg.msg, base_gain_offset,
-                          tx_should_abort_cb, NULL);
-            state = RX_PROCESS;
-            if (tx_msg.repeats > 0) {
-                tx_msg.repeats--;
-            }
-            if (tx_msg.repeats == 0) {
-                if (strncmp(tx_msg.msg, "CQ", 2) == 0) {
-                    subject_i_set(cq_enabled, false);
-                }
-                tx_msg.msg[0] = '\0';
-            }
-            return;
-        }
+    if (!subject_i_get(tx_enabled)) {
+        return;
+    }
+    pthread_mutex_lock(&tx_mux);
+    bool go = tx_msg.msg[0] != '\0' && tx_time_slot == odd && sec_since_slot_start < ftx_max_tx_start(tx_picked);
+    if (go) {
+        strcpy(tx_on_air, tx_msg.msg);
+        tx_on_air_freq    = (int32_t)param_i_get(cfg.ft8.tx_freq());
+        tx_not_swapped[0] = '\0';
+        tx_seq_at_start   = seq;
+    }
+    pthread_mutex_unlock(&tx_mux);
+    if (!go) {
+        return;
     }
 
+    state = TX_PROCESS;
+    add_tx_text(tx_on_air);
+    /* tx_worker sends at FT8_TX_AUDIO_HZ with the VFO moved to put it on tx_freq */
+    app_wf_set_tx_shift(tx_on_air_freq - FT8_TX_AUDIO_HZ);
+    bool sent = tx_worker_run(tx_on_air, tx_on_air_freq, base_gain_offset, tx_should_abort_cb, NULL);
+    state = RX_PROCESS;
+    if (!sent) {
+        return;     /* stopped, or the next message goes out now */
+    }
+
+    pthread_mutex_lock(&tx_mux);
+    tx_picked = false;      /* only the first TX after a pick can start late */
+    if (strcmp(tx_msg.msg, tx_on_air) == 0) {   /* not moved on meanwhile */
+        if (tx_msg.repeats > 0) {
+            tx_msg.repeats--;
+        }
+        if (tx_msg.repeats == 0) {
+            if (strncmp(tx_msg.msg, "CQ", 2) == 0) {
+                subject_i_set(cq_enabled, false);
+            }
+            tx_msg.msg[0] = '\0';
+        }
+    }
+    pthread_mutex_unlock(&tx_mux);
+}
+
+static void on_tick_cb(const slot_info_t *info, bool new_slot,
+                       float sec_since_slot_start, void *ctx) {
+    (void)info;
+    (void)sec_since_slot_start;
+    (void)ctx;
+
+    bool have_tx_msg = tx_msg_pending();
+
+    /* No state change here: the TX thread may have keyed already */
     if (new_slot) {
-        state = RX_PROCESS;
         struct timespec now;
         clock_gettime(CLOCK_REALTIME, &now);
 
