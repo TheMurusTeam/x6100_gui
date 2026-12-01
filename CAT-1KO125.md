@@ -23,7 +23,10 @@ noted.
 | 9 | New vendor command `7E 05`: radio busy (read only) | `6351034`, `991704a`, `fae6c0d` | `src/cat/civ_processor.cpp`, `src/radio_busy.c` |
 | 10 | Icom command `16 12` (AGC) read and write, with OFF and AUTO | `ea2c860` | `src/cat/civ_processor.cpp` |
 
-All ten are on the `1ko125` branch of TheMurusTeam/x6100_gui. Changes 1–5
+All ten are on the `1ko125` branch of TheMurusTeam/x6100_gui, which is now
+based on OpenX6100 v1.3.0. That release changed how the LAN
+server opens a session (mandatory login, one client at a time): see
+"Network session since OpenX6100 v1.3.0" below. Changes 1–5
 have been tested on the radio; changes 6–10 are waiting for their test. None of them changes how an existing command behaves
 for existing clients, except the two bug fixes (1 and 3), which make the
 radio answer as the serial CAT and the CI-V reference already said it
@@ -397,7 +400,10 @@ transmitted the carrier.
    `CTL_TYPE_CLOSE` on the control port and on the audio port, and in
    `cat_lan_shutdown()`: if the PTT was keyed from the network and the radio
    is still transmitting, `set_ptt(false)`, with a log line giving the
-   reason.
+   reason. Since the merge of OpenX6100 v1.3.0 the release is inside
+   `end_session()` (log reason `session ended`), so it also happens when
+   the client sends a new are-you-there or logs in again: a client that
+   reconnects in the middle of a TX finds the radio in RX.
 2. **Audio watchdog, 3 seconds.** If the PTT was keyed from the network and
    no TX audio packet has come from the client for 3 s
    (`LAN_TX_AUDIO_TIMEOUT`), the PTT is released
@@ -863,6 +869,60 @@ its AGC control.
 
 ---
 
+## Network session since OpenX6100 v1.3.0
+
+Not a 1KO125 change: OpenX6100 v1.3.0 (commits `ce9f5fa`, `1005f62`,
+`436e1f2`) made the LAN server behave like wfview's, and 1KO125 took it
+with the merge. It is described here because every network client has to
+follow it. File: `src/cat/lan/cat_lan.cpp`.
+
+### Login is mandatory
+
+- User **`root`**, password **`root`** (`AUTH_USERNAME`, `AUTH_PASSWORD`,
+  fixed in the firmware). The user must be `root` encoded with wfview's
+  `passcode_encode`; the password is accepted encoded or in clear. The
+  16-byte fields are compared exactly up to the first zero (`rootx` is not
+  `root`).
+- Wrong credentials: the login answer carries **`error = 0xFEFFFFFF`**
+  (wfview shows "Invalid Username/Password") and the session waits for
+  another login. Before v1.3.0 wrong credentials were only logged and the
+  connection went on.
+- Without a successful login the token request and the stream request
+  (conninfo) are ignored, and the CI-V and audio ports accept nothing.
+
+### One gate per port
+
+- **Control port (50001):** an are-you-there opens a session, but not
+  while a client logged in from **another IP** is connected. From the
+  same IP it is always accepted, also from a different port (a client
+  that restarts or reconnects): the old session is ended (`end_session()`)
+  and a new one starts. Everything else is accepted only from the address
+  and port that sent the are-you-there.
+- **CI-V (50002) and audio (50003) ports:** the are-you-there is accepted
+  only after the login and from the control port's IP; everything else only
+  from the address and port that sent it.
+- Retransmissions go only to the logged-in client.
+
+### What a client should do
+
+- Log in with `root` / `root` (or make them configurable with this
+  default), and tell the user clearly when the answer is `0xFEFFFFFF`.
+- Expect **one client at a time**: while another computer is connected,
+  there is no answer at all, not even a refusal, until it closes or stops
+  pinging for 15 s (`PING_TIMEOUT_SEC`). Say so to the user instead of
+  retrying silently. The same happens for 15 s when the computer changes IP
+  while connected.
+- Send the control pings from the login on: the 15 s timeout now counts
+  from the login, not from the opening of the CI-V stream.
+- Never expect a TX to survive a reconnection (see change 5).
+
+### Tests
+
+Covered by OpenX6100's `tests/test_cat_lan.cpp`, adapted to 1KO125 in
+`ab6be04` (the network PTT is counted through `set_modem`, change 7).
+
+---
+
 ## Notes for client developers: commands used as they are
 
 Not changed by 1KO125, listed because x6100-mac relies on them and their
@@ -884,8 +944,8 @@ behaviour is easy to get wrong.
 
 ## Status and upstream
 
-- On `1ko125`: all ten changes; 1–5 tested on the radio, 6–10 waiting for
-  their test.
+- On `1ko125`: all ten changes, on top of OpenX6100 v1.3.0; 1–5 tested on
+  the radio, 6–10 waiting for their test.
 - Pull request to OpenX6100: **not opened yet**. It will contain all ten
   changes; its description should give the reasons above: LAN/serial parity
   (only read commands unblocked), vendor commands so that no existing Icom
