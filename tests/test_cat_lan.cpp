@@ -35,6 +35,9 @@ std::atomic<int> audio_sent{0};
 
 bool  fake_is_rx() { return true; }
 void  fake_set_ptt(bool on) { if (on) ptt_on++; }
+// 1KO125: 1C 00 01 from the network keys the modem (the client's audio),
+// not the radio's microphone: counted as a keying too
+void  fake_set_modem(bool on) { if (on) ptt_on++; }
 bool  fake_tx_info(uint8_t *, float *alc, float *pwr, float *vswr) { *alc = 0; *pwr = 0; *vswr = 1; return false; }
 float fake_s_meter() { return -73.0f; }
 
@@ -51,8 +54,8 @@ void     fake_psd_set_active(uint32_t, bool) {}
 void     fake_psd_chunks(uint32_t, uint16_t) {}
 void     fake_psd_unsubscribe(uint32_t) {}
 
-const radio_port_t     radio_port = {&fake_is_rx, &fake_set_ptt, nullptr, nullptr, nullptr};
-const telemetry_port_t telemetry_port = {&fake_tx_info, &fake_s_meter};
+const radio_port_t     radio_port = {&fake_is_rx, &fake_set_ptt, nullptr, &fake_set_modem, nullptr, nullptr};
+const telemetry_port_t telemetry_port = {&fake_tx_info, nullptr, &fake_s_meter};
 const audio_port_t     audio_port = {nullptr, &fake_create_player, &fake_player_send, nullptr,
                                      &fake_player_release, nullptr, nullptr, nullptr};
 const dsp_audio_port_t dsp_audio_port = {&fake_dsp_subscribe, &fake_dsp_set_active, &fake_dsp_unsubscribe};
