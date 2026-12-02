@@ -74,6 +74,7 @@ constexpr uint8_t S_1KO_DNF    = 0x02; /* notch: on, auto, centre, width */
 constexpr uint8_t S_1KO_STATION = 0x03; /* station identity, read only */
 constexpr uint8_t S_1KO_TXMETER = 0x04; /* TX power, SWR, ALC, read only */
 constexpr uint8_t S_1KO_BUSY    = 0x05; /* radio busy (an app is open), read only */
+constexpr uint8_t S_1KO_ATU     = 0x06; /* ATU on, tuning memory for this frequency, read only */
 
 constexpr uint8_t CODE_OK = 0xFB;
 constexpr uint8_t CODE_NG = 0xFA;
@@ -643,8 +644,26 @@ static std::string_view handle_1ko_busy(const CivPacketView &request, CivTxPacke
     return resp.set_command(C_1KO_VENDOR).set_subcommand(S_1KO_BUSY).append_byte(bb).get_packet();
 }
 
+// 7E 06: ATU state as the radio's ATU label shows it.  EN = the ATU is on
+// (cfg.atu_enabled(), the ATU key); MM = a tuning memory is loaded for the
+// current antenna and frequency (cfg_atu_is_loaded(), the label white rather
+// than orange).  MM is 00 whenever the ATU is off: the cache publishes no
+// memory then.  Both are read under their own locks.  Read only.
+static std::string_view handle_1ko_atu(const CivPacketView &request, CivTxPacker &resp) {
+    if (request.get_subcommand_data().size() != 0) {
+        return resp.set_ng().get_packet();
+    }
+    uint8_t out[2];
+    out[0] = cfg.atu_enabled()->get() ? 1 : 0;
+    out[1] = cfg_atu_is_loaded() ? 1 : 0;
+    return resp.set_command(C_1KO_VENDOR).set_subcommand(S_1KO_ATU).append_data(out, 2).get_packet();
+}
+
 std::string_view handle_1ko_vendor_x7e(const CivPacketView &request, CivTxPacker &resp) {
     std::string_view data = request.get_command_data();
+    if (data.size() >= 1 && request.get_subcommand() == S_1KO_ATU) {
+        return handle_1ko_atu(request, resp);
+    }
     if (data.size() >= 1 && request.get_subcommand() == S_1KO_BUSY) {
         return handle_1ko_busy(request, resp);
     }
@@ -1142,6 +1161,25 @@ std::string_view handle_ctl_ptt_x1c(const CivPacketView &request, CivTxPacker &r
             }
             return resp.set_command(request.get_command()).set_subcommand(0x00).append_byte(CODE_OK).get_packet();
         }
+    }
+    // 1C 01: the ATU on or off, as a short press of the radio's ATU key
+    // (toggle_atu_enabled() in main_screen.c): the same parameter, whose
+    // observers tell the BASE, load the tuning memory and redraw the label.
+    // The key's voice and message stay with the key.  Never transmits: 02
+    // (start tuning, the key's long press) is not supported and answers NG.
+    if ((data_size >= 1) && (request.get_subcommand() == 0x01)) {
+        if (data_size == 1) {
+            return resp.set_command(request.get_command()).set_subcommand(0x01)
+                .append_byte(static_cast<uint8_t>(cfg.atu_enabled()->get() ? 1 : 0)).get_packet();
+        }
+        if (data_size == 2) {
+            uint8_t v = static_cast<uint8_t>(request.get_command_data()[1]);
+            if (v == 0 || v == 1) {
+                cfg.atu_enabled()->set(v);
+                return resp.set_ok().get_packet();
+            }
+        }
+        return resp.set_ng().get_packet();
     }
     return civ::detail::set_unsupported(request, resp);
 }

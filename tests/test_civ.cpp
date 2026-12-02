@@ -11,6 +11,7 @@
 
 #include "cat/civ_processor.h"
 #include "cat/civ_protocol.h"
+#include "cfg/atu.h"
 #include "cfg/db.h"
 #include "cfg/settings_internal.h"
 #include "cfg/settings_manager.h"
@@ -876,6 +877,101 @@ TEST_CASE("C_CTL_SCP sub 0x1A invalid sweep speed is ignored", "[cat]") {
     }));
     REQUIRE(send({0x1A, 0x00}) == std::vector<uint8_t>({
         0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, C_CTL_SCP, 0x1A, 0x00, 0x02, 0xFD
+    }));
+}
+
+// ---- 1KO125: 1C 01, ATU on/off, and 7E 06, ATU state --------------------
+
+static std::vector<uint8_t> civ_send(uint8_t cmd, const std::vector<uint8_t> &payload) {
+    auto raw = ci_v_frame(cmd, payload);
+    CivPacketView req(raw.data(), raw.size());
+    static uint8_t txBuf[256];
+    CivTxPacker packer(txBuf, 0xE0, LOCAL_ADDRESS);
+    return to_bytes(process_civ_message(req, packer));
+}
+
+TEST_CASE("1C 01 reads and sets the ATU as the ATU key does", "[cat]") {
+    TestDbGuard db;
+    SettingsManager mgr;
+    init_band_5(db, mgr);
+    cfg_set_instance(&mgr);
+
+    mgr.p_atu_enabled.set(0);
+    REQUIRE(civ_send(C_CTL_PTT, {0x01}) == std::vector<uint8_t>({
+        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, C_CTL_PTT, 0x01, 0x00, 0xFD
+    }));
+
+    REQUIRE(civ_send(C_CTL_PTT, {0x01, 0x01}) == std::vector<uint8_t>({
+        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, CODE_OK, 0xFD
+    }));
+    REQUIRE(mgr.p_atu_enabled.get() == 1);
+    REQUIRE(civ_send(C_CTL_PTT, {0x01}) == std::vector<uint8_t>({
+        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, C_CTL_PTT, 0x01, 0x01, 0xFD
+    }));
+
+    REQUIRE(civ_send(C_CTL_PTT, {0x01, 0x00}) == std::vector<uint8_t>({
+        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, CODE_OK, 0xFD
+    }));
+    REQUIRE(mgr.p_atu_enabled.get() == 0);
+}
+
+TEST_CASE("1C 01 02 (start tuning) and other values answer NG and change nothing", "[cat]") {
+    TestDbGuard db;
+    SettingsManager mgr;
+    init_band_5(db, mgr);
+    cfg_set_instance(&mgr);
+
+    mgr.p_atu_enabled.set(1);
+    const std::vector<uint8_t> ng = {0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, CODE_NG, 0xFD};
+    REQUIRE(civ_send(C_CTL_PTT, {0x01, 0x02}) == ng);
+    REQUIRE(civ_send(C_CTL_PTT, {0x01, 0x03}) == ng);
+    REQUIRE(civ_send(C_CTL_PTT, {0x01, 0x01, 0x00}) == ng);
+    REQUIRE(mgr.p_atu_enabled.get() == 1);
+}
+
+TEST_CASE("1C 00 (PTT) read is unchanged by 1C 01", "[cat]") {
+    TestDbGuard db;
+    SettingsManager mgr;
+    init_band_5(db, mgr);
+    cfg_set_instance(&mgr);
+
+    REQUIRE(civ_send(C_CTL_PTT, {0x00}) == std::vector<uint8_t>({
+        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, C_CTL_PTT, 0x00, 0x00, 0xFD
+    }));
+}
+
+TEST_CASE("7E 06 reads ATU on and tuning memory loaded", "[cat]") {
+    TestDbGuard db;
+    SettingsManager mgr;
+    init_band_5(db, mgr);
+    cfg_set_instance(&mgr);
+
+    mgr.p_atu_enabled.set(0);
+    atu_network.loaded.set(false);
+    REQUIRE(civ_send(0x7E, {0x06}) == std::vector<uint8_t>({
+        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, 0x7E, 0x06, 0x00, 0x00, 0xFD
+    }));
+
+    mgr.p_atu_enabled.set(1);
+    REQUIRE(civ_send(0x7E, {0x06}) == std::vector<uint8_t>({
+        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, 0x7E, 0x06, 0x01, 0x00, 0xFD
+    }));
+
+    atu_network.loaded.set(true);
+    REQUIRE(civ_send(0x7E, {0x06}) == std::vector<uint8_t>({
+        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, 0x7E, 0x06, 0x01, 0x01, 0xFD
+    }));
+    atu_network.loaded.set(false);
+}
+
+TEST_CASE("7E 06 is read only", "[cat]") {
+    TestDbGuard db;
+    SettingsManager mgr;
+    init_band_5(db, mgr);
+    cfg_set_instance(&mgr);
+
+    REQUIRE(civ_send(0x7E, {0x06, 0x01}) == std::vector<uint8_t>({
+        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, CODE_NG, 0xFD
     }));
 }
 
