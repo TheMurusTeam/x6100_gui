@@ -22,12 +22,13 @@ noted.
 | 8 | New vendor command `7E 04`: TX meter (read only) | `48ae540` | `src/cat/civ_processor.cpp`, `src/tx_info.c` |
 | 9 | New vendor command `7E 05`: radio busy (read only) | `6351034`, `991704a`, `fae6c0d` | `src/cat/civ_processor.cpp`, `src/radio_busy.c` |
 | 10 | Icom command `16 12` (AGC) read and write, with OFF and AUTO | `ea2c860` | `src/cat/civ_processor.cpp` |
+| 11 | Icom command `1C 01` (ATU on/off) and vendor command `7E 06` (ATU state, read only) | `8642c4d` | `src/cat/civ_processor.cpp` |
 
-All ten are on the `1ko125` branch of TheMurusTeam/x6100_gui, which is now
+All eleven are on the `1ko125` branch of TheMurusTeam/x6100_gui, which is now
 based on OpenX6100 v1.3.0. That release changed how the LAN
 server opens a session (mandatory login, one client at a time): see
 "Network session since OpenX6100 v1.3.0" below. Changes 1–5
-have been tested on the radio; changes 6–10 are waiting for their test. None of them changes how an existing command behaves
+have been tested on the radio; changes 6–11 are waiting for their test. None of them changes how an existing command behaves
 for existing clients, except the two bug fixes (1 and 3), which make the
 radio answer as the serial CAT and the CI-V reference already said it
 should.
@@ -869,6 +870,99 @@ its AGC control.
 
 ---
 
+## 11. `1C 01`: ATU on and off, and `7E 06`: ATU state (read only)
+
+**Commit:** `8642c4d` · **File:** `src/cat/civ_processor.cpp`
+(`handle_ctl_ptt_x1c()` for `1C 01`; `handle_1ko_atu()`, subcommand
+`S_1KO_ATU = 0x06`)
+
+### Why
+
+A client should switch the automatic tuner on and off as the radio's ATU
+key does, and show what the radio's `ATU` label shows: on with a tuning
+memory for the current frequency (white), on without one (orange), off.
+Every `1C 01` answered NG, and nothing could read whether a memory exists.
+
+### What the ATU key does (and the commands do the same)
+
+- A **short press** of the ATU key (or the microphone's TUNER key)
+  toggles `cfg.atu_enabled()`, a **global** parameter (not per band or
+  mode). Its observers tell the BASE (`x6100_control_atu_set()`), load the
+  tuning memory nearest to the frequency for the current antenna
+  (`atu_network`, within 25 kHz) and send it to the BASE, and redraw the
+  label in the UI thread.
+- A **long press** starts tuning, which **transmits**. Not available over
+  CAT (see below).
+
+### `1C 01`: on and off
+
+```
+read:   FE FE A4 E0 1C 01 FD     ->  FE FE E0 A4 1C 01 SS FD   (00 off, 01 on)
+write:  FE FE A4 E0 1C 01 00 FD  ->  FB   (off)
+        FE FE A4 E0 1C 01 01 FD  ->  FB   (on)
+```
+
+- A write sets the same parameter as the key, so BASE, memory and label
+  follow exactly as with the key. The key's voice ("Auto tuner on") and
+  its message stay with the key, as for the other CAT writes.
+- **`1C 01 02` (start tuning) answers NG**, and so does any other value or
+  a longer frame; nothing changes. Tuning sends a carrier and is left out
+  on purpose. **No form of `1C 01` keys the radio.**
+- The read never answers `02` (tuning): use `1C 00` or `7E 04` to see a
+  transmission.
+- Over the LAN the network PTT (change 5, 7) takes only `1C 00` frames:
+  `1C 01 01` has the same length as `1C 00 01` but is never taken for a
+  PTT.
+
+### `7E 06`: ATU state
+
+```
+TX:  FE FE A4 E0 7E 06 FD
+RX:  FE FE E0 A4 7E 06 EN MM FD
+```
+
+| Field | Contents |
+|---|---|
+| `EN` | `01` the ATU is on, `00` off (same as `1C 01`) |
+| `MM` | `01` a tuning memory is loaded for the current antenna and frequency, `00` none. Always `00` while the ATU is off. |
+
+So: `01 01` = label white, `01 00` = label orange (on, no memory: the
+next tuning will make one), `00 00` = off. The label is greyed out when a
+transverter covers the frequency; `7E 06` does not report that.
+
+**NG (`FA`)** when any byte follows `06`: the command is read only.
+
+Both values are read under their own locks (`ParamInt`, the `loaded`
+subject of `atu_network`), so the CAT and LAN threads read them safely.
+
+### Use
+
+x6100-mac reads `1C 01` or `7E 06` when it connects and once a second with
+the other controls, so its ATU button follows the radio's key too.
+
+### Compatibility
+
+Firmware without this change answers NG to both; a client then disables
+its ATU button.
+
+### Tests
+
+1. ATU off: `1C 01` → `1C 01 00`; `7E 06` → `7E 06 00 00`.
+2. `1C 01 01` → `FB`; the radio's `ATU` label lights up as with the key
+   (white with a memory for this band and antenna, orange without);
+   `7E 06` → `01 01` or `01 00` to match.
+3. `1C 01 00` → `FB`; the label goes off; `7E 06` → `00 00`.
+4. ATU on, change band (or frequency by more than 25 kHz): `7E 06` `MM`
+   follows the label's colour.
+5. Switch the ATU with the radio's key: the next reads follow.
+6. During 1–5 the radio **never transmits** (no power on the meter).
+7. `1C 01 02`, `1C 01 03`, `7E 06 00` → `FA`, nothing changes.
+8. Same answers over the LAN and the serial/USB port.
+9. `1C 00` (PTT) and the network PTT safety, `7E 01`–`7E 05`, `16 12`:
+   unchanged.
+
+---
+
 ## Network session since OpenX6100 v1.3.0
 
 Not a 1KO125 change: OpenX6100 v1.3.0 (commits `ce9f5fa`, `1005f62`,
@@ -938,15 +1032,15 @@ behaviour is easy to get wrong.
 | `16 02` / `16 22` / `16 40` | Preamp, NB, NR. (`16 12`, AGC: see change 10.) |
 | `1A 03` | Filter width as an Icom code, read only. SSB/CW: code ≤ 9 → code × 50 + 50 Hz, otherwise code × 100 − 400; AM/FM: code × 200 + 200. |
 | `27 15 00` + 5 BCD (least significant first) | Scope span = half width in Hz; the radio sets zoom = round(50 kHz / span), kept to 1, 2, 4, 8 (per mode). The zoom in use can be read from the scope frames (span = 100 kHz / zoom). |
-| `1C 00` | PTT, see changes 5 and 7. Over the LAN it keys the modem (client audio); over the serial/USB port it keys the radio's microphone. |
+| `1C 00` | PTT, see changes 5 and 7. (`1C 01`, ATU: see change 11.) Over the LAN it keys the modem (client audio); over the serial/USB port it keys the radio's microphone. |
 
 ---
 
 ## Status and upstream
 
-- On `1ko125`: all ten changes, on top of OpenX6100 v1.3.0; 1–5 tested on
-  the radio, 6–10 waiting for their test.
-- Pull request to OpenX6100: **not opened yet**. It will contain all ten
+- On `1ko125`: all eleven changes, on top of OpenX6100 v1.3.0; 1–5 tested
+  on the radio, 6–11 waiting for their test.
+- Pull request to OpenX6100: **not opened yet**. It will contain all eleven
   changes; its description should give the reasons above: LAN/serial parity
   (only read commands unblocked), vendor commands so that no existing Icom
   command changes behaviour, the `14 09` bug that read and wrote the TX
@@ -956,7 +1050,8 @@ behaviour is easy to get wrong.
   client's audio (also a bug for wfview with OpenX6100), a TX meter
   because `15 11` and `15 12` cannot be used (left unfixed by choice), ,
   a "radio busy" state so that clients do not fight the radio's own apps,
-  and the AGC over the Icom `16 12` with OFF and AUTO.
+  the AGC over the Icom `16 12` with OFF and AUTO, and the ATU on/off over
+  the Icom `1C 01` with its state in `7E 06` (tuning left out on purpose).
 - Open items: width of the notch (full or half, change 4); `from_bcd_be()`
   with an even number of digits in `scope_streamer.cpp` (change 2).
 
