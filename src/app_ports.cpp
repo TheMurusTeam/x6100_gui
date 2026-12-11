@@ -53,6 +53,10 @@ static int port_audio_player_send(audio_port_player_t *player, int16_t *samples,
     return audio_player_send(reinterpret_cast<audio_player_t *>(player), samples, n);
 }
 
+static int port_audio_player_send_within(audio_port_player_t *player, int16_t *samples, size_t n, int timeout_ms) {
+    return audio_player_send_within(reinterpret_cast<audio_player_t *>(player), samples, n, timeout_ms);
+}
+
 static void port_audio_player_wait(audio_port_player_t *player) {
     audio_player_wait(reinterpret_cast<audio_player_t *>(player));
 }
@@ -174,6 +178,7 @@ static const audio_port_t audio_port = {
     .set_play_vol = &port_audio_set_play_vol,
     .gain_db = &port_audio_gain_db,
     .gain_db_transition = &port_audio_gain_db_transition,
+    .player_send_within = &port_audio_player_send_within,
 };
 
 static const dsp_audio_port_t dsp_audio_port = {

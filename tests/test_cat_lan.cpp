@@ -56,6 +56,16 @@ float fake_s_meter() { return -73.0f; }
 audio_port_player_t *fake_create_player(uint32_t, uint32_t) { return reinterpret_cast<audio_port_player_t *>(&audio_sent); }
 int  fake_player_send(audio_port_player_t *, int16_t *, size_t) { audio_sent++; return 0; }
 void fake_player_release(audio_port_player_t *) {}
+// A codec sink that stopped taking audio: waits the time it is given, takes nothing
+std::atomic<bool> sink_stalled{false};
+std::atomic<int>  last_wait_ms{-1};
+int fake_player_send_within(audio_port_player_t *, int16_t *, size_t n, int timeout_ms) {
+    audio_sent++;
+    last_wait_ms = timeout_ms;
+    if (!sink_stalled) return (int)n;
+    std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+    return 0;
+}
 
 uint32_t fake_dsp_subscribe(dsp_audio_float_cb_t, uint32_t) { return 1; }
 void     fake_dsp_set_active(uint32_t, bool) {}
@@ -69,7 +79,8 @@ void     fake_psd_unsubscribe(uint32_t) {}
 const radio_port_t     radio_port = {&fake_is_rx, &fake_set_ptt, nullptr, &fake_set_modem, nullptr};
 const telemetry_port_t telemetry_port = {&fake_tx_info, &fake_s_meter};
 const audio_port_t     audio_port = {nullptr, &fake_create_player, &fake_player_send, nullptr,
-                                     &fake_player_release, nullptr, nullptr, nullptr};
+                                     &fake_player_release, nullptr, nullptr, nullptr,
+                                     &fake_player_send_within};
 const dsp_audio_port_t dsp_audio_port = {&fake_dsp_subscribe, &fake_dsp_set_active, &fake_dsp_unsubscribe};
 const psd_port_t       psd_port = {&fake_psd_subscribe, &fake_psd_set_active, &fake_psd_chunks, &fake_psd_unsubscribe};
 const app_ports_t      ports = {&radio_port, &telemetry_port, &audio_port, &dsp_audio_port, &psd_port};
@@ -789,6 +800,26 @@ TEST_CASE("Network CAT: TX from the network in the other cases", "[cat][lan]") {
         settle();
         CHECK_FALSE(radio_tx);
         mgr.p_lan_tx_audio.set(0);
+    }
+
+    SECTION("a codec sink that takes no TX audio: the CI-V port still answers and the TX is released after 3 s") {
+        Station st(0x1500);
+        st.civ.ptt_on_frame();
+        st.audio.audio_data();
+        settle();
+        REQUIRE(radio_tx);
+        CHECK(last_wait_ms == 200);    // audio taken: a packet may wait for room
+        sink_stalled = true;
+        send_audio_for(st.audio, 1000);
+        CHECK(last_wait_ms == 0);      // nothing taken: the next ones don't wait
+        st.civ.ptt_on_frame();         // already keyed: answered, nothing changes
+        CHECK(ptt_answer(st.civ) == 0xFB);
+        CHECK(radio_tx);
+        send_audio_for(st.audio, 2600); // the watchdog runs: no audio taken for 3 s
+        CHECK_FALSE(radio_tx);
+        sink_stalled = false;
+        st.ctrl.control(CONTROL, CTL_TYPE_CLOSE);
+        settle();
     }
 
     SECTION("a client that leaves TX audio off (txenable 0) keys the microphone") {

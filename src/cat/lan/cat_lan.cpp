@@ -121,6 +121,17 @@ static const app_ports_t *g_ports = nullptr;
 #define LAN_TX_AUDIO_TIMEOUT std::chrono::seconds(3)
 #define LAN_PTT_TX_WAIT      std::chrono::seconds(2)         // keyed, TX not seen yet
 #define LAN_CODEC_LPCM16     0x04                            // wfview: LPCM, 1 channel, 16 bit
+// TX audio goes to PulseAudio from this thread, which also answers CI-V and
+// pings and runs the watchdog: player_send() waited for room in the stream
+// as long as it took, so a codec sink that stopped taking audio held the
+// thread, the watchdog never ran and the radio stayed keyed. Now a packet
+// waits at most LAN_TX_AUDIO_WAIT_MS (it covers a burst of packets after a
+// Wi-Fi pause, as the unbounded wait did) and what doesn't fit is dropped;
+// once a packet got no room at all, the next ones don't wait until audio is
+// taken again. Only audio taken feeds the watchdog, so a stalled sink
+// releases the TX after LAN_TX_AUDIO_TIMEOUT.
+#define LAN_TX_AUDIO_WAIT_MS 200
+static bool lan_tx_audio_stalled = false;
 static bool lan_ptt_active  = false;
 static bool lan_ptt_seen_tx = false;
 static bool lan_tx_modem    = false; // the TX keyed from the network is the modem's
@@ -204,6 +215,7 @@ static bool lan_ptt_write(const uint8_t *civ, size_t len, CivTxPacker &resp, std
                 return true;
             }
             lan_tx_modem      = lan_client_tx_audio();
+            lan_tx_audio_stalled = false;
             lan_ptt_active    = true;
             lan_ptt_seen_tx   = false;
             lan_ptt_on_time   = now;
@@ -868,13 +880,17 @@ static void process_audio_packet(const uint8_t *buf, size_t len, const sockaddr_
 
         // wfview sends its TX audio all the time: played only while the
         // network transmits, never into the codec under FT8, a voice message
-        // or the Bluetooth headset, or in RX. Only audio played feeds the
-        // watchdog: a TX with no player is released after 3 s.
+        // or the Bluetooth headset, or in RX. Only audio PulseAudio takes
+        // feeds the watchdog: a TX with no player, or a sink that takes
+        // nothing (see LAN_TX_AUDIO_WAIT_MS), is released after 3 s.
         if (wfview_player && lan_tx_audio_usable() && lan_ptt_active && lan_tx_modem) {
-            lan_last_tx_audio = std::chrono::steady_clock::now();
             const int16_t *pcm = (const int16_t *)(buf + payload_offset);
             size_t nsamples = datalen / 2;
-            g_ports->audio->player_send(wfview_player, const_cast<int16_t *>(pcm), nsamples);
+            int taken = g_ports->audio->player_send_within(wfview_player, const_cast<int16_t *>(pcm), nsamples,
+                                                           lan_tx_audio_stalled ? 0 : LAN_TX_AUDIO_WAIT_MS);
+            lan_tx_audio_stalled = nsamples > 0 && taken <= 0;
+            if (taken > 0)
+                lan_last_tx_audio = std::chrono::steady_clock::now();
         }
     }
 }
@@ -891,6 +907,7 @@ static void cleanup_audio() {
         g_ports->audio->player_release(wfview_player);
         wfview_player = nullptr;
     }
+    lan_tx_audio_stalled = false;
 
     client_audio_valid = false;
 }
