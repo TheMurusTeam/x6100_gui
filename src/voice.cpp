@@ -143,6 +143,11 @@ static void * say_thread(void *arg) {
         doc->speech_settings.relative.volume = cfg.voice.volume()->get() / 100.0;
         doc->set_owner(player);
 
+        /* Into the codec, and nothing stops it during a TX: while the
+         * modem transmits (a network client, the Bluetooth headset with
+         * listening off) the speech goes on the air, and AUDIO_PLAY_ON
+         * sets the microphone levels to 0 for the time, so a TX on the
+         * mic path goes quiet. See cat_lan.cpp ("Not handled"). */
         if (!bt) {
             audio_set_play_mode(AUDIO_PLAY_ON);
         }

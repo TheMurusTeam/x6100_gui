@@ -162,6 +162,15 @@ static std::atomic<bool> lan_local_ptt{false};
 // client's until its 1C 00 00 or the end of its session. The serial/USB CAT
 // is unchanged (set_ptt). Record mode (x6100_voice_rec) is not set: with it
 // the radio did not go into TX (bt_audio.c).
+// Not handled: the codec is the modulator's input during a modem TX, so
+// whatever the GUI plays into it goes on the air with the client's audio,
+// the voice mode's speech above all (voice.cpp, Settings > Voice > Voice
+// mode). Its AUDIO_PLAY_ON also sets the microphone levels to 0 while it
+// speaks, so a network TX on the radio's mic/line (Radio mic) goes quiet
+// for that time, and turns record mode on (see above: its effect on a TX
+// already running was not tried). Voice mode Off (or When LCD off, with
+// the screen on) keeps the automatic speech off the air; what the operator
+// asks the radio to say (voice_sure()) is spoken all the same.
 // Settings > Network TX audio: "Computer" (0, the default) offers TX audio
 // to the client and keys the modem as above; "Radio mic" (1) offers none and
 // treats every client as one that sends none, so the network PTT keys the
