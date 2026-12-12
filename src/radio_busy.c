@@ -3,26 +3,26 @@
  *
  *  Xiegu X6100 LVGL GUI
  *
- *  1KO125: "radio busy" for CAT 7E 05.
+ *  "Radio busy" for CAT 7E 05.
  *
- *  Why: an app open on the radio (FT8, WEFAX, SSTV...) sets mode, filter
- *  and frequency for itself and holds them, so a network client changing
- *  them fights it (WEFAX open: voice from the Mac went out in USB-D).  The
- *  user's rule: anything open other than the main screen makes the radio
- *  busy, and the client pauses until it is free.  The firmware only says
- *  whether it is busy.
+ *  An app open on the radio (FT8, WeFax, SSTV...) sets mode, filter and
+ *  frequency for itself and holds them, so a network client changing them
+ *  fights it (WeFax open: voice from the client went out in USB-D). The
+ *  rule: anything open other than the main screen makes the radio busy,
+ *  and a client can pause until it is free. The firmware only says whether
+ *  it is busy, not by what.
  *
- *  Busy = a dialog running (every app of the APP menu, Settings, QTH,
+ *  Busy = a dialog running (every app of the APP pages, Settings, QTH,
  *  Callsign, the frequency entry...: what MSG_DIALOG_START / STOP already
- *  announce, as for the waterfall and the AF scopes), or the RTTY or the
- *  Broadcast app on: those two run on the main screen instead of a dialog.
- *  Windows opened inside an app (Channels over it, text windows) belong to
- *  it.  Free: the main screen with its button pages, the short messages
- *  and the GENE info pop-up.
+ *  announce, as for the waterfall), or the RTTY app on (1KO125: or the
+ *  Broadcast app): it runs on the main screen (a button page and a panel)
+ *  instead of a dialog. Windows opened inside an app (Channels over it,
+ *  text windows) belong to it. Free: the main screen with its button pages
+ *  and the short messages.
  *
  *  Computed every BUSY_PERIOD_MS by an LVGL timer in the UI thread and kept
  *  in an atomic for the CAT and LAN threads, which never touch the dialogs
- *  or LVGL.
+ *  or LVGL. So the answer may lag the screen by up to BUSY_PERIOD_MS.
  */
 
 #include "radio_busy.h"
@@ -31,7 +31,7 @@
 
 #include "lvgl/lvgl.h"
 
-#include "app_broadcast.h"
+#include "app_broadcast.h"   /* 1KO125 */
 #include "pubsub_ids.h"
 #include "rtty.h"
 
@@ -46,6 +46,7 @@ static void dialog_stop_cb(void *s, lv_msg_t *m)  { (void)s; (void)m; dialog_on 
 static void busy_timer_cb(lv_timer_t *t)
 {
     (void)t;
+    /* 1KO125: the Broadcast app runs on the main screen too, as RTTY */
     atomic_store(&busy, dialog_on || app_broadcast_is_on() || rtty_get_state() != RTTY_OFF);
 }
 

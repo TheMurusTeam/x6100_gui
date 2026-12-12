@@ -67,7 +67,7 @@ void     fake_psd_chunks(uint32_t, uint16_t) {}
 void     fake_psd_unsubscribe(uint32_t) {}
 
 const radio_port_t     radio_port = {&fake_is_rx, &fake_set_ptt, nullptr, &fake_set_modem, nullptr};
-const telemetry_port_t telemetry_port = {&fake_tx_info, nullptr, &fake_s_meter}; // 1KO125 order: tx_info_raw second
+const telemetry_port_t telemetry_port = {&fake_tx_info, &fake_s_meter};
 const audio_port_t     audio_port = {nullptr, &fake_create_player, &fake_player_send, nullptr,
                                      &fake_player_release, nullptr, nullptr, nullptr};
 const dsp_audio_port_t dsp_audio_port = {&fake_dsp_subscribe, &fake_dsp_set_active, &fake_dsp_unsubscribe};

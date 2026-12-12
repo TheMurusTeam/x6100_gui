@@ -162,13 +162,13 @@ static const radio_port_t radio_port = {
     .set_freq = &port_set_freq,
     .set_modem = &port_set_modem,
     .set_pwr = &port_set_pwr,
-    .is_busy = &radio_busy_get,         /* 1KO125 */
+    .is_busy = &radio_busy_get,
 };
 
 static const telemetry_port_t telemetry_port = {
     .tx_info_refresh = &port_tx_info_refresh,
-    .tx_info_raw = &port_tx_info_raw,
     .s_meter_get_raw_db = &port_s_meter_get_raw_db,
+    .tx_info_raw = &port_tx_info_raw,
 };
 
 static const audio_port_t audio_port = {

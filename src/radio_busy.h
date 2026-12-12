@@ -3,7 +3,7 @@
  *
  *  Xiegu X6100 LVGL GUI
  *
- *  1KO125: "radio busy" for CAT 7E 05: an app is open on the radio.
+ *  "Radio busy" for CAT 7E 05: an app is open on the radio.
  *  Computed in the UI thread, read from any thread.
  */
 
