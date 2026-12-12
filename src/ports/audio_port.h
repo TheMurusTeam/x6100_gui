@@ -18,4 +18,7 @@ typedef struct {
     float (*set_play_vol)(float db);
     void (*gain_db)(int16_t *buf, size_t samples, float gain, int16_t *out);
     void (*gain_db_transition)(int16_t *buf, size_t samples, float gain1, float gain2, int16_t *out);
+    // As player_send, but waits at most timeout_ms for room (0: only what
+    // fits now). Returns the samples taken, -1 on an error.
+    int  (*player_send_within)(audio_port_player_t *player, int16_t *samples, size_t n, int timeout_ms);
 } audio_port_t;

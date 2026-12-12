@@ -15,6 +15,7 @@
 #include <pthread.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 
 #include <alsa/asoundlib.h>
 #include <alsa/mixer.h>
@@ -293,6 +294,64 @@ int audio_player_send(audio_player_t *player, int16_t *samples_buf, size_t sampl
         bytes_left -= chunk_size;
     }
     return res;
+}
+
+/* As audio_player_send(), but waits at most timeout_ms for room in the
+ * stream (0: takes only what fits now) and returns the samples it took,
+ * -1 on an error. audio_player_send() waits for room as long as it takes:
+ * fine for a thread that only plays, but the network CAT thread also
+ * answers CI-V, pings and runs the TX watchdog, and a stream that stopped
+ * taking audio (the codec's sink stalled) held it for good, with the radio
+ * keyed. What is not taken is dropped by the caller. Mono, as
+ * audio_player_send(). Polls every 2 ms rather than waiting on the
+ * mainloop's signal: pa_threaded_mainloop_wait() has no timeout. */
+int audio_player_send_within(audio_player_t *player, int16_t *samples_buf, size_t samples, int timeout_ms) {
+    if (!player) return -1;
+
+    if (player->is_paused) {
+        pa_threaded_mainloop_lock(mloop);
+        pa_stream_cork(player->stream, 0, NULL, NULL);
+        pa_threaded_mainloop_unlock(mloop);
+        player->is_paused = false;
+    }
+
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+
+    uint8_t *src_ptr    = (uint8_t *)samples_buf;
+    size_t   bytes_left = samples * 2;
+
+    while (bytes_left > 0) {
+        pa_threaded_mainloop_lock(mloop);
+        size_t writable_size = pa_stream_writable_size(player->stream);
+
+        if (writable_size == (size_t)-1) {
+            pa_threaded_mainloop_unlock(mloop);
+            LV_LOG_ERROR("pa_stream_writable_size() failed: %s", pa_strerror(pa_context_errno(ctx)));
+            return -1;
+        }
+        if (writable_size == 0) {
+            pa_threaded_mainloop_unlock(mloop);
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            long elapsed_ms = (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000;
+            if (elapsed_ms >= timeout_ms) break;
+            usleep(2000);
+            continue;
+        }
+        size_t chunk_size = (bytes_left < writable_size) ? bytes_left : writable_size;
+        chunk_size &= ~(size_t)1; // whole samples
+
+        int res = pa_stream_write(player->stream, src_ptr, chunk_size, NULL, 0, PA_SEEK_RELATIVE);
+        pa_threaded_mainloop_unlock(mloop);
+
+        if (res < 0) {
+            LV_LOG_ERROR("pa_stream_write() failed: %s", pa_strerror(pa_context_errno(ctx)));
+            return -1;
+        }
+        src_ptr    += chunk_size;
+        bytes_left -= chunk_size;
+    }
+    return (int)(samples - bytes_left / 2);
 }
 
 static void stream_drain_callback(pa_stream *s, int success, void *userdata) {

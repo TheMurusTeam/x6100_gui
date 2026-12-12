@@ -41,6 +41,8 @@ audio_player_t *audio_get_player(uint32_t sample_rate, uint32_t ch);
  * bt_audio.c). NULL if the stream cannot be opened. */
 audio_player_t *audio_create_player_on(const char *device, uint32_t sample_rate, uint32_t ch);
 int audio_player_send(audio_player_t *player, int16_t *samples_buf, size_t samples);
+/* Waits at most timeout_ms for room; returns the samples taken, -1 on error */
+int audio_player_send_within(audio_player_t *player, int16_t *samples_buf, size_t samples, int timeout_ms);
 void audio_player_wait(audio_player_t *player);
 void audio_player_release(audio_player_t *player);
 
