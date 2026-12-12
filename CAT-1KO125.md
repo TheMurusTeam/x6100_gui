@@ -25,13 +25,40 @@ noted.
 | 11 | Icom command `1C 01` (ATU on/off) and vendor command `7E 06` (ATU state, read only) | `8642c4d` | `src/cat/civ_processor.cpp` |
 
 All eleven are on the `1ko125` branch of TheMurusTeam/x6100_gui, which is now
-based on OpenX6100 v1.3.0. That release changed how the LAN
-server opens a session (mandatory login, one client at a time): see
-"Network session since OpenX6100 v1.3.0" below. Changes 1–5
-have been tested on the radio; changes 6–11 are waiting for their test. None of them changes how an existing command behaves
-for existing clients, except the two bug fixes (1 and 3), which make the
-radio answer as the serial CAT and the CI-V reference already said it
-should.
+based on OpenX6100 main 23bfdcf (v1.3.0 and OpenVoiceCommand). That
+release changed how the LAN server opens a session (mandatory login, one
+client at a time): see "Network session since OpenX6100 v1.3.0" below.
+All eleven have been tested on the radio. None of them changes how an
+existing command behaves for existing clients, except the bug fixes (1, 3
+and `04`, see below), which make the radio answer as the serial CAT and
+the CI-V reference already said it should.
+
+**Since 2026-12-12 1KO125 runs the versions reviewed for OpenX6100**
+(pull requests #467, #468, #469, #470, #499, and the PulseAudio fix that
+follows #467). The sections below tell why each change was made; where
+the reviewed version behaves differently, "Changes from the OpenX6100
+review" right after this table says so and wins. The vendor command
+`0x7E` is now OpenX6100's own: its reference is
+`docs/cat-vendor-commands.md`.
+
+## Changes from the OpenX6100 review (2026-12-12)
+
+What a client sees differently from the sections below. Tested on the
+radio with Shack 6100 (Mac, iPad, iPhone) and wfview.
+
+| Area | Now | PR |
+|---|---|---|
+| LAN CI-V frames (change 1) | A frame is cut as the serial port cuts it: extra `FE` skipped, it ends at the first `FD`; a frame without `FD` is ignored (it crashed the GUI). `FB`/`FA` and frames from the radio's own address (echoes) are ignored, so nothing loops with a client that echoes. | #468 |
+| `04` (read mode) | Answers mode + filter `01`, not the mode twice (filter `00` in LSB, `05`/`07` in NFM/CW-R before). | #468 |
+| `7E 01` in CW and CW-R (change 2) | Only the high edge is used: width = 2 × (high − key tone). NG if high ≤ key tone (before, the edge written last won, and a negative width was clipped and answered FB). Other modes unchanged. | #470 |
+| Network TX audio (changes 5, 7) | The radio offers TX audio to the client (`txsample`/`enablea` in its capabilities; wfview sent none before). Only LPCM 16 bit mono (codec `0x04`) at the client's TX rate; with another codec `1C 00 01` answers NG. A client that asks for no TX audio (`txenable` 0) keys the radio's microphone/line, and that key is not watched. | #467 |
+| Settings > General > **Network TX audio** | Computer (default): as above. Radio mic: no TX audio offered, the network PTT keys the radio's mic/line (for wfview, which has no switch for it). Applies at the next connection. | #467 |
+| `1C 00 01` over the network | NG while the radio is already in TX (FT8, a voice message, the microphone, or the network's own previous TX until the BASE reports RX: a re-key a few hundredths of a second after an unkey gets NG, key again). | #467 |
+| Network PTT release (change 5) | Released also when the client closes the CI-V stream or makes a new CI-V handshake, and when the server stops. The radio's front PTT key takes over a network TX. The 3 s watchdog counts only TX audio actually played: a client that stops sending, or a PulseAudio stream that stops taking audio, releases after 3 s. | #467, PulseAudio fix |
+| Network TX audio during the voice mode | The voice mode's speech plays into the codec, so during a network modem TX it goes on the air too (and mutes a Radio-mic TX while it speaks). Not changed, only noted: Voice mode Off avoids it. | PulseAudio fix |
+| `1C 01` (change 11) | A write answers NG unless the radio is in RX (not while it transmits or tunes). Reading always works. | #469 |
+| `7E 05` (change 9) | MSG windows count as busy, as every dialog; the Broadcast app (1KO125 only) still counts as busy. | #470 |
+| `27 15` (scope span) write | Must be receiver + 5 BCD bytes with a span above 0, otherwise NG (no data ended the GUI). | #499 |
 
 Conventions used below: the radio presents itself as an IC-705, CI-V
 address `A4`; the controller is `E0`. Frames are written as hex bytes,
@@ -1038,21 +1065,18 @@ behaviour is easy to get wrong.
 
 ## Status and upstream
 
-- On `1ko125`: all eleven changes, on top of OpenX6100 v1.3.0; 1–5 tested
-  on the radio, 6–11 waiting for their test.
-- Pull request to OpenX6100: **not opened yet**. It will contain all eleven
-  changes; its description should give the reasons above: LAN/serial parity
-  (only read commands unblocked), vendor commands so that no existing Icom
-  command changes behaviour, the `14 09` bug that read and wrote the TX
-  power, the radio staying in TX when a network client disappears, the
-  station identity read from the radio by the clients' macros, and the
-  network PTT that put the radio's microphone on the air instead of the
-  client's audio (also a bug for wfview with OpenX6100), a TX meter
-  because `15 11` and `15 12` cannot be used (left unfixed by choice), ,
-  a "radio busy" state so that clients do not fight the radio's own apps,
-  the AGC over the Icom `16 12` with OFF and AUTO, and the ATU on/off over
-  the Icom `1C 01` with its state in `7E 06` (tuning left out on purpose).
-- Open items: width of the notch (full or half, change 4); `from_bcd_be()`
-  with an even number of digits in `scope_streamer.cpp` (change 2).
+- On `1ko125`: all eleven changes, in the versions reviewed for
+  OpenX6100, on top of OpenX6100 main 23bfdcf; tested on the radio.
+- OpenX6100 pull requests (opened 2026-12-07 and 2026-12-11, waiting for
+  the maintainers): #467 network TX safety (changes 5, 7), #468 CI-V frames
+  without data over the network (change 1), #469 `16 12` and `1C 01`
+  (changes 10, 11), #470 vendor commands `7E 01`–`7E 06` (changes 2, 4, 6,
+  8, 9, 11), #499 `27 15` without data. The PulseAudio fix is ready and
+  will be opened once #467 is merged. The `14 09` fix (change 3) is already
+  in OpenX6100.
+- Open items: width of the notch (full or half, change 4); `27 1E` reads
+  its values with `from_bcd_be()`, which reads one byte too many with an
+  even number of digits, and its length checks allow reading past short
+  data (`scope_streamer.cpp`).
 
 Hany El Imam — 1KO125
