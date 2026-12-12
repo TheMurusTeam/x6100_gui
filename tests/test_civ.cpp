@@ -11,7 +11,6 @@
 
 #include "cat/civ_processor.h"
 #include "cat/civ_protocol.h"
-#include "cfg/atu.h"
 #include "cfg/db.h"
 #include "cfg/settings_internal.h"
 #include "cfg/settings_manager.h"
@@ -30,11 +29,6 @@ bool fake_tx_info_refresh(uint8_t *, float *alc, float *pwr, float *vswr) {
 }
 
 float fake_s_meter_get_raw_db() { return -73.0f; }
-void fake_tx_info_raw(float *pwr, float *swr, float *alc) {
-    *pwr = 5.0f;
-    *swr = 1.35f;
-    *alc = 2.5f;
-}
 bool    fake_is_rx() { return true; }
 void    fake_set_ptt(bool) {}
 
@@ -48,7 +42,6 @@ const radio_port_t test_radio_port = {
 
 const telemetry_port_t test_telemetry_port = {
     .tx_info_refresh = &fake_tx_info_refresh,
-    .tx_info_raw = &fake_tx_info_raw,
     .s_meter_get_raw_db = &fake_s_meter_get_raw_db,
 };
 
@@ -642,122 +635,6 @@ TEST_CASE("C_CTL_PTT read returns RX state from stub", "[cat]") {
     }));
 }
 
-// ---- 1KO125: 7E 04, TX meter -----------------------------------------------
-
-TEST_CASE("7E 04 reads TX state, power, SWR and ALC as BCD", "[cat]") {
-    TestDbGuard db;
-    SettingsManager mgr;
-    init_band_5(db, mgr);
-    cfg_set_instance(&mgr);
-
-    auto raw = ci_v_frame(0x7E, {0x04});
-    CivPacketView req(raw.data(), raw.size());
-    uint8_t txBuf[256];
-    CivTxPacker packer(txBuf, 0xE0, LOCAL_ADDRESS);
-    auto sv = process_civ_message(req, packer);
-
-    /* stub: RX, 5.0 W, SWR 1.35, ALC 2.5 */
-    REQUIRE(to_bytes(sv) == std::vector<uint8_t>({
-        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, 0x7E, 0x04,
-        0x00, 0x00, 0x50, 0x01, 0x35, 0x00, 0x25, 0xFD
-    }));
-}
-
-TEST_CASE("7E 04 with data is NG (read only)", "[cat]") {
-    TestDbGuard db;
-    SettingsManager mgr;
-    init_band_5(db, mgr);
-    cfg_set_instance(&mgr);
-
-    auto raw = ci_v_frame(0x7E, {0x04, 0x00});
-    CivPacketView req(raw.data(), raw.size());
-    uint8_t txBuf[256];
-    CivTxPacker packer(txBuf, 0xE0, LOCAL_ADDRESS);
-    auto sv = process_civ_message(req, packer);
-
-    REQUIRE(to_bytes(sv) == std::vector<uint8_t>({
-        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, CODE_NG, 0xFD
-    }));
-}
-
-// ---- 1KO125: 16 12, AGC ---------------------------------------------------
-
-static std::vector<uint8_t> civ_run(const std::vector<uint8_t> &raw) {
-    CivPacketView req(raw.data(), raw.size());
-    static uint8_t txBuf[256];
-    CivTxPacker packer(txBuf, 0xE0, LOCAL_ADDRESS);
-    return to_bytes(process_civ_message(req, packer));
-}
-
-TEST_CASE("16 12 reads and sets the AGC with the 1KO125 codes", "[cat]") {
-    TestDbGuard db;
-    SettingsManager mgr;
-    init_band_5(db, mgr);
-    cfg_set_instance(&mgr);
-
-    const std::vector<uint8_t> ok = {0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, CODE_OK, 0xFD};
-    const struct { uint8_t code; x6100_agc_t agc; } map[] = {
-        {0x00, x6100_agc_off}, {0x01, x6100_agc_fast},
-        {0x02, x6100_agc_auto}, {0x03, x6100_agc_slow},
-    };
-    for (const auto &m : map) {
-        REQUIRE(civ_run(ci_v_frame(0x16, {0x12, m.code})) == ok);
-        REQUIRE(mgr.cp_cur_agc.get() == (int32_t)m.agc);
-        REQUIRE(civ_run(ci_v_frame(0x16, {0x12})) == std::vector<uint8_t>({
-            0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, 0x16, 0x12, m.code, 0xFD
-        }));
-    }
-}
-
-TEST_CASE("16 12 with an unknown code is NG and changes nothing", "[cat]") {
-    TestDbGuard db;
-    SettingsManager mgr;
-    init_band_5(db, mgr);
-    cfg_set_instance(&mgr);
-
-    int32_t before = mgr.cp_cur_agc.get();
-    const std::vector<uint8_t> ng = {0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, CODE_NG, 0xFD};
-    REQUIRE(civ_run(ci_v_frame(0x16, {0x12, 0x04})) == ng);
-    REQUIRE(civ_run(ci_v_frame(0x16, {0x12, 0xFF})) == ng);
-    REQUIRE(mgr.cp_cur_agc.get() == before);
-}
-
-// ---- 1KO125: 7E 05, radio busy ---------------------------------------------
-
-TEST_CASE("7E 05 with no busy_get in the port reads free", "[cat]") {
-    TestDbGuard db;
-    SettingsManager mgr;
-    init_band_5(db, mgr);
-    cfg_set_instance(&mgr);
-
-    auto raw = ci_v_frame(0x7E, {0x05});
-    CivPacketView req(raw.data(), raw.size());
-    uint8_t txBuf[256];
-    CivTxPacker packer(txBuf, 0xE0, LOCAL_ADDRESS);
-    auto sv = process_civ_message(req, packer);
-
-    REQUIRE(to_bytes(sv) == std::vector<uint8_t>({
-        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, 0x7E, 0x05, 0x00, 0xFD
-    }));
-}
-
-TEST_CASE("7E 05 with data is NG (read only)", "[cat]") {
-    TestDbGuard db;
-    SettingsManager mgr;
-    init_band_5(db, mgr);
-    cfg_set_instance(&mgr);
-
-    auto raw = ci_v_frame(0x7E, {0x05, 0x00});
-    CivPacketView req(raw.data(), raw.size());
-    uint8_t txBuf[256];
-    CivTxPacker packer(txBuf, 0xE0, LOCAL_ADDRESS);
-    auto sv = process_civ_message(req, packer);
-
-    REQUIRE(to_bytes(sv) == std::vector<uint8_t>({
-        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, CODE_NG, 0xFD
-    }));
-}
-
 // ---- C_SEND_SEL_FREQ (0x25) ------------------------------------------------
 
 TEST_CASE("C_SEND_SEL_FREQ main/sub freq read", "[cat]") {
@@ -887,15 +764,50 @@ TEST_CASE("C_CTL_SCP sub 0x1A invalid sweep speed is ignored", "[cat]") {
     }));
 }
 
-// ---- 1KO125: 1C 01, ATU on/off, and 7E 06, ATU state --------------------
+// ---- 16 12, AGC -------------------------------------------------------------
 
-static std::vector<uint8_t> civ_send(uint8_t cmd, const std::vector<uint8_t> &payload) {
-    auto raw = ci_v_frame(cmd, payload);
+static std::vector<uint8_t> civ_run(const std::vector<uint8_t> &raw) {
     CivPacketView req(raw.data(), raw.size());
     static uint8_t txBuf[256];
     CivTxPacker packer(txBuf, 0xE0, LOCAL_ADDRESS);
     return to_bytes(process_civ_message(req, packer));
 }
+
+TEST_CASE("16 12 reads and sets the AGC (00 OFF, 01 FAST, 02 AUTO, 03 SLOW)", "[cat]") {
+    TestDbGuard db;
+    SettingsManager mgr;
+    init_band_5(db, mgr);
+    cfg_set_instance(&mgr);
+
+    const std::vector<uint8_t> ok = {0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, CODE_OK, 0xFD};
+    const struct { uint8_t code; x6100_agc_t agc; } map[] = {
+        {0x00, x6100_agc_off}, {0x01, x6100_agc_fast},
+        {0x02, x6100_agc_auto}, {0x03, x6100_agc_slow},
+    };
+    for (const auto &m : map) {
+        REQUIRE(civ_run(ci_v_frame(0x16, {0x12, m.code})) == ok);
+        REQUIRE(mgr.cp_cur_agc.get() == (int32_t)m.agc);
+        REQUIRE(civ_run(ci_v_frame(0x16, {0x12})) == std::vector<uint8_t>({
+            0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, 0x16, 0x12, m.code, 0xFD
+        }));
+    }
+}
+
+TEST_CASE("16 12 with an unknown code is NG and changes nothing", "[cat]") {
+    TestDbGuard db;
+    SettingsManager mgr;
+    init_band_5(db, mgr);
+    cfg_set_instance(&mgr);
+
+    int32_t before = mgr.cp_cur_agc.get();
+    const std::vector<uint8_t> ng = {0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, CODE_NG, 0xFD};
+    REQUIRE(civ_run(ci_v_frame(0x16, {0x12, 0x04})) == ng);
+    REQUIRE(civ_run(ci_v_frame(0x16, {0x12, 0xFF})) == ng);
+    REQUIRE(mgr.cp_cur_agc.get() == before);
+}
+
+
+// ---- 1C 01, ATU on/off -----------------------------------------------------
 
 TEST_CASE("1C 01 reads and sets the ATU as the ATU key does", "[cat]") {
     TestDbGuard db;
@@ -903,26 +815,21 @@ TEST_CASE("1C 01 reads and sets the ATU as the ATU key does", "[cat]") {
     init_band_5(db, mgr);
     cfg_set_instance(&mgr);
 
+    const std::vector<uint8_t> ok = {0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, CODE_OK, 0xFD};
     mgr.p_atu_enabled.set(0);
-    REQUIRE(civ_send(C_CTL_PTT, {0x01}) == std::vector<uint8_t>({
-        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, C_CTL_PTT, 0x01, 0x00, 0xFD
+    REQUIRE(civ_run(ci_v_frame(0x1C, {0x01})) == std::vector<uint8_t>({
+        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, 0x1C, 0x01, 0x00, 0xFD
     }));
-
-    REQUIRE(civ_send(C_CTL_PTT, {0x01, 0x01}) == std::vector<uint8_t>({
-        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, CODE_OK, 0xFD
-    }));
+    REQUIRE(civ_run(ci_v_frame(0x1C, {0x01, 0x01})) == ok);
     REQUIRE(mgr.p_atu_enabled.get() == 1);
-    REQUIRE(civ_send(C_CTL_PTT, {0x01}) == std::vector<uint8_t>({
-        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, C_CTL_PTT, 0x01, 0x01, 0xFD
+    REQUIRE(civ_run(ci_v_frame(0x1C, {0x01})) == std::vector<uint8_t>({
+        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, 0x1C, 0x01, 0x01, 0xFD
     }));
-
-    REQUIRE(civ_send(C_CTL_PTT, {0x01, 0x00}) == std::vector<uint8_t>({
-        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, CODE_OK, 0xFD
-    }));
+    REQUIRE(civ_run(ci_v_frame(0x1C, {0x01, 0x00})) == ok);
     REQUIRE(mgr.p_atu_enabled.get() == 0);
 }
 
-TEST_CASE("1C 01 02 (start tuning) and other values answer NG and change nothing", "[cat]") {
+TEST_CASE("1C 01 02 (start tuning) and other values are NG and change nothing", "[cat]") {
     TestDbGuard db;
     SettingsManager mgr;
     init_band_5(db, mgr);
@@ -930,10 +837,68 @@ TEST_CASE("1C 01 02 (start tuning) and other values answer NG and change nothing
 
     mgr.p_atu_enabled.set(1);
     const std::vector<uint8_t> ng = {0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, CODE_NG, 0xFD};
-    REQUIRE(civ_send(C_CTL_PTT, {0x01, 0x02}) == ng);
-    REQUIRE(civ_send(C_CTL_PTT, {0x01, 0x03}) == ng);
-    REQUIRE(civ_send(C_CTL_PTT, {0x01, 0x01, 0x00}) == ng);
+    REQUIRE(civ_run(ci_v_frame(0x1C, {0x01, 0x02})) == ng);
+    REQUIRE(civ_run(ci_v_frame(0x1C, {0x01, 0x03})) == ng);
+    REQUIRE(civ_run(ci_v_frame(0x1C, {0x01, 0x01, 0x00})) == ng);
     REQUIRE(mgr.p_atu_enabled.get() == 1);
+}
+
+// A radio for the 1C 01 tests: RX or TX as set, counting PTT and modem keyings
+namespace {
+bool atu_rx = true;
+int  atu_keyings = 0;
+bool atu_is_rx() { return atu_rx; }
+void atu_key(bool) { atu_keyings++; }
+const radio_port_t atu_radio_port = {
+    .is_rx = &atu_is_rx,
+    .set_ptt = &atu_key,
+    .set_freq = nullptr,
+    .set_modem = &atu_key,
+    .set_pwr = nullptr,
+};
+const app_ports_t atu_ports = {
+    .radio = &atu_radio_port,
+    .telemetry = test_ports.telemetry,
+    .audio = nullptr,
+    .dsp_audio = nullptr,
+};
+// civ_set_ports() for one test, back to test_ports after it
+struct AtuPortsGuard {
+    AtuPortsGuard() { atu_rx = true; atu_keyings = 0; civ_set_ports(&atu_ports); }
+    ~AtuPortsGuard() { civ_set_ports(&test_ports); }
+};
+} // namespace
+
+TEST_CASE("1C 01 never calls PTT or modem", "[cat]") {
+    TestDbGuard db;
+    SettingsManager mgr;
+    init_band_5(db, mgr);
+    cfg_set_instance(&mgr);
+    AtuPortsGuard ports_guard;
+
+    for (uint8_t v : {0x00, 0x01, 0x02, 0x03, 0xFF}) {
+        civ_run(ci_v_frame(0x1C, {0x01, v}));
+    }
+    civ_run(ci_v_frame(0x1C, {0x01}));
+    REQUIRE(atu_keyings == 0);
+}
+
+TEST_CASE("1C 01 writes are NG while the radio transmits or tunes; reading still works", "[cat]") {
+    TestDbGuard db;
+    SettingsManager mgr;
+    init_band_5(db, mgr);
+    cfg_set_instance(&mgr);
+    AtuPortsGuard ports_guard;
+
+    mgr.p_atu_enabled.set(1);
+    atu_rx = false;
+    const std::vector<uint8_t> ng = {0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, CODE_NG, 0xFD};
+    CHECK(civ_run(ci_v_frame(0x1C, {0x01, 0x00})) == ng);
+    CHECK(civ_run(ci_v_frame(0x1C, {0x01, 0x01})) == ng);
+    CHECK(mgr.p_atu_enabled.get() == 1);
+    CHECK(civ_run(ci_v_frame(0x1C, {0x01})) == std::vector<uint8_t>({
+        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, 0x1C, 0x01, 0x01, 0xFD
+    }));
 }
 
 TEST_CASE("1C 00 (PTT) read is unchanged by 1C 01", "[cat]") {
@@ -942,43 +907,8 @@ TEST_CASE("1C 00 (PTT) read is unchanged by 1C 01", "[cat]") {
     init_band_5(db, mgr);
     cfg_set_instance(&mgr);
 
-    REQUIRE(civ_send(C_CTL_PTT, {0x00}) == std::vector<uint8_t>({
-        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, C_CTL_PTT, 0x00, 0x00, 0xFD
-    }));
-}
-
-TEST_CASE("7E 06 reads ATU on and tuning memory loaded", "[cat]") {
-    TestDbGuard db;
-    SettingsManager mgr;
-    init_band_5(db, mgr);
-    cfg_set_instance(&mgr);
-
-    mgr.p_atu_enabled.set(0);
-    atu_network.loaded.set(false);
-    REQUIRE(civ_send(0x7E, {0x06}) == std::vector<uint8_t>({
-        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, 0x7E, 0x06, 0x00, 0x00, 0xFD
-    }));
-
-    mgr.p_atu_enabled.set(1);
-    REQUIRE(civ_send(0x7E, {0x06}) == std::vector<uint8_t>({
-        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, 0x7E, 0x06, 0x01, 0x00, 0xFD
-    }));
-
-    atu_network.loaded.set(true);
-    REQUIRE(civ_send(0x7E, {0x06}) == std::vector<uint8_t>({
-        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, 0x7E, 0x06, 0x01, 0x01, 0xFD
-    }));
-    atu_network.loaded.set(false);
-}
-
-TEST_CASE("7E 06 is read only", "[cat]") {
-    TestDbGuard db;
-    SettingsManager mgr;
-    init_band_5(db, mgr);
-    cfg_set_instance(&mgr);
-
-    REQUIRE(civ_send(0x7E, {0x06, 0x01}) == std::vector<uint8_t>({
-        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, CODE_NG, 0xFD
+    REQUIRE(civ_run(ci_v_frame(0x1C, {0x00})) == std::vector<uint8_t>({
+        0xFE, 0xFE, 0xE0, LOCAL_ADDRESS, 0x1C, 0x00, 0x00, 0xFD
     }));
 }
 
